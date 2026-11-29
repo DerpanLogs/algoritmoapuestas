@@ -1,9 +1,9 @@
 """Fuente opcional de alineaciones: API publica no documentada de Sofascore.
 
-Es un enriquecimiento, no una dependencia dura. La API responde 403 con
-frecuencia desde IPs de datacenter, asi que el pipeline la trata como fuente
-best-effort: si falla, `disponibilidad_partidos` queda vacia y se reporta el
-motivo, nunca se rellena con datos inventados.
+El acceso usa `curl_cffi` con huella de Chrome, igual que el resto de fuentes
+hostiles. La API responde 403 desde rangos de datacenter (Colab incluido), asi
+que el conector es best-effort: si falla, `disponibilidad_partidos` queda vacia
+y el informe del ETL lo declara. Nunca se rellena con datos inventados.
 """
 
 from __future__ import annotations
@@ -12,36 +12,53 @@ import logging
 import time
 from typing import Any
 
-from ..config import AGENTE_USUARIO, TIMEOUT_SEGUNDOS
+from ..config import TIMEOUT_SEGUNDOS
+from . import http
 
 LOG = logging.getLogger(__name__)
 
 BASE = "https://api.sofascore.com/api/v1"
 TORNEO_PREMIER = 17
 
+CABECERAS_API = {
+    "Accept": "application/json, text/plain, */*",
+    "Referer": "https://www.sofascore.com/",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-site",
+}
+
+_SESION: Any | None = None
+
 
 class ErrorFuente(RuntimeError):
     """Sofascore no entrego datos utilizables."""
 
 
-def _get(ruta: str) -> dict[str, Any]:
-    import requests
+def _sesion() -> Any:
+    global _SESION
+    if _SESION is None:
+        _SESION = http.sesion_navegador(cabeceras=CABECERAS_API)
+    return _SESION
 
+
+def _get(ruta: str) -> dict[str, Any]:
     url = f"{BASE}/{ruta.lstrip('/')}"
-    respuesta = requests.get(
-        url,
-        timeout=TIMEOUT_SEGUNDOS,
-        headers={
-            "User-Agent": AGENTE_USUARIO,
-            "Accept": "application/json",
-            "Referer": "https://www.sofascore.com/",
-        },
-    )
-    if respuesta.status_code == 403:
-        raise ErrorFuente("Sofascore respondio 403 (bloqueo de la API)")
-    if respuesta.status_code != 200:
-        raise ErrorFuente(f"Sofascore respondio {respuesta.status_code} en {ruta}")
-    return respuesta.json()
+    try:
+        respuesta = http.obtener(
+            url,
+            sesion=_sesion(),
+            timeout=TIMEOUT_SEGUNDOS,
+            cabeceras=CABECERAS_API,
+        )
+    except http.ErrorHTTP as exc:
+        if exc.estado == 403:
+            raise ErrorFuente("Sofascore respondio 403 (bloqueo de la API)") from exc
+        raise ErrorFuente(str(exc)) from exc
+    try:
+        return respuesta.json()
+    except Exception as exc:
+        raise ErrorFuente(f"Respuesta no JSON en {url}: {exc}") from exc
 
 
 def disponible() -> tuple[bool, str]:

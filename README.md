@@ -3,29 +3,31 @@
 Pipeline ETL en Python que persiste un data warehouse de fútbol en **Apache Parquet** sobre Google
 Drive y lo consulta con **DuckDB**. El piloto incluido ingesta la temporada completa de la Premier
 League 2019-2020 cruzando cuotas de football-data.co.uk con métricas de Understat, resuelve
-entidades con `rapidfuzz` y valida la integridad antes de publicar.
+entidades con `rapidfuzz` y valida la integridad antes de publicar. Todos los accesos de red usan
+`curl_cffi` con huella de Chrome y, cuando Understat bloquea la IP de la nube, entra un respaldo
+por CSV abiertos que no depende de scraping.
 
 Repositorio: <https://github.com/derpanlogs/algoritmoapuestas>
 
 ## Estado de la última corrida
 
-Corrida local del piloto (sin Understat ni Sofascore por bloqueo de red, ver
-[Fuentes](#fuentes-y-disponibilidad)):
+Corrida local del piloto (Understat bloqueado por IP, respaldo FPL activo, Sofascore con 403;
+ver [Fuentes](#fuentes-y-disponibilidad)):
 
 | Tabla | Capa | Filas |
 |---|---|---:|
 | estadios | Dimensión | 20 |
 | equipos | Dimensión | 20 |
-| jugadores | Dimensión | 0 |
+| jugadores | Dimensión | 663 |
 | entrenadores | Dimensión | 28 |
 | árbitros | Dimensión | 21 |
 | partidos | Hecho | 380 |
 | mercado_cuotas | Hecho | 16 240 |
-| jugador_partidos | Hecho | 0 |
+| jugador_partidos | Hecho | 10 580 |
 | disponibilidad_partidos | Hecho | 0 |
 | entrenador_partidos | Hecho | 759 |
 | arbitro_partidos | Hecho | 380 |
-| entity_crosswalk | Gobierno | 110 |
+| entity_crosswalk | Gobierno | 806 |
 
 **122 validaciones superadas, 0 huérfanos de FK, 0 duplicados de PK.**
 
@@ -45,7 +47,7 @@ python -m pip install -r requirements.txt
 python -m src.init_dw                         # estructura + 12 tablas vacías + DuckDB
 python -m src.etl_pilot                       # piloto 2019-2020
 python -m src.audit                           # filas y % de NULL por tabla
-python -m unittest discover -s tests -t .     # 63 pruebas
+python -m unittest discover -s tests -t .     # 81 pruebas
 ```
 
 En local los datos van a `./data` (ignorado por git). La ruta se puede fijar con `--raiz` o con la
@@ -72,9 +74,10 @@ variable `FUTBOL_DW_ROOT`.
 │   ├── audit.py               # auditoría de filas y NULL
 │   └── sources/
 │       ├── football_data.py   # resultados y cuotas
-│       ├── understat.py       # xG y estadísticas por jugador
+│       ├── http.py            # curl_cffi con huella de Chrome y reintentos
+│       ├── understat.py       # xG, jugadores y respaldo CSV de FPL
 │       └── sofascore.py       # alineaciones (opcional)
-└── tests/                     # 63 pruebas con unittest
+└── tests/                     # 81 pruebas con unittest
 ```
 
 ## Las 12 tablas
@@ -179,15 +182,36 @@ falla, el pipeline lanza `ErrorIntegridadDW` y no publica.
 | Fuente | Aporta | Estado en la corrida local |
 |---|---|---|
 | football-data.co.uk | Resultados, cuotas de 8 casas, árbitro, tiros y tarjetas | OK, 380 partidos y 16 240 cuotas |
-| Understat | xG por partido y estadísticas por jugador | Bloqueado por su muro anti-bot desde esta IP |
+| Understat | xG por partido y estadísticas por jugador | Bloqueado por IP desde esta máquina |
+| Fantasy-Premier-League (CSV) | Respaldo de jugadores, minutos, goles y xG de equipo | OK, 663 jugadores y 10 580 filas jugador-partido |
 | Sofascore | Alineaciones para disponibilidad | HTTP 403 (API no documentada) |
 
-Política ante fallos de fuente: se registra el motivo, se dejan las columnas en NULL y el reporte
-del ETL lo declara. El pipeline nunca rellena métricas que no pudo descargar.
-
 Cuando Understat responde, cada partido cruzado queda con `fuente_metricas = 'UNDERSTAT'` y
-`estado_metricas = 'PARCIAL'`, porque la liga solo publica xG a nivel de partido. `COMPLETE` queda
-reservado para cuando estén todas las métricas avanzadas de la tabla.
+`estado_metricas = 'PARCIAL'`, porque la liga solo publica xG a nivel de partido. Con el respaldo,
+el partido queda con `fuente_metricas = 'FPL_CSV'` y el mismo `PARCIAL`. `COMPLETE` queda reservado
+para cuando estén todas las métricas avanzadas de la tabla.
+
+## Conectores de red
+
+`curl_cffi` reproduce el handshake TLS y HTTP/2 de Chrome. Eso resuelve el filtro por cliente, que
+es la parte que un script puede controlar; no resuelve el bloqueo por rango de IP, que es lo que
+sufre Google Colab con Understat. Por eso cada conector hostil tiene dos caminos:
+
+* `src/sources/http.py` centraliza la sesión `Session(impersonate="chrome")`, las cabeceras de
+  navegador y los reintentos con espera exponencial y jitter. Un 403 o un 429 se reintenta pocas
+  veces y luego se propaga `ErrorHTTP`.
+* `src/sources/understat.py` extrae `datesData`, `teamsData`, `playersData` y `rostersData` del
+  HTML. Si el muro anti-bot aparece, `descargar_respaldo` baja los CSV de
+  `vaastav/Fantasy-Premier-League` desde raw.githubusercontent.com: `teams.csv`, `players_raw.csv`,
+  `fixtures.csv`, `gws/merged_gw.csv` y los 20 `understat_<Equipo>.csv` con xG por partido.
+* `src/sources/sofascore.py` usa la misma sesión con cabeceras JSON y reintentos.
+
+El respaldo no inventa xG por jugador: la fuente publica xG de equipo por partido y xG de jugador
+solo por temporada, así que `jugador_partidos.xg` queda en NULL en modo respaldo y se declara en el
+informe del ETL. Repartir el total de temporada entre partidos sería un dato fabricado.
+
+La dependencia `understatapi` se retiró: fijaba `certifi` a una versión que rompe la instalación en
+Python 3.13 y ya no se usa.
 
 ## Catálogos semilla
 
@@ -215,7 +239,8 @@ Opciones útiles de `etl_pilot`:
 
 ```bash
 python -m src.etl_pilot --max-partidos-jugadores 380   # temporada completa de Understat
-python -m src.etl_pilot --sin-understat                # solo football-data
+python -m src.etl_pilot --sin-understat                # solo football-data y respaldo
+python -m src.etl_pilot --sin-respaldo                 # no usa los CSV de FPL
 python -m src.etl_pilot --sin-descarga                 # usa la caché de raw/
 ```
 
@@ -223,8 +248,9 @@ python -m src.etl_pilot --sin-descarga                 # usa la caché de raw/
 
 * **Disponibilidad vacía sin Sofascore.** La tabla existe y se valida, pero queda en 0 filas hasta
   que haya un feed de lesiones y sanciones accesible.
-* **Jugadores y `jugador_partidos` vacíos sin Understat.** La ruta está implementada y probada con
-  HTML simulado, pero requiere red hacia Understat.
+* **xG por jugador en NULL cuando se usa el respaldo.** El respaldo trae xG de equipo por partido y
+  la participación por jugador, pero no xG individual por partido. Con Understat accesible sí se
+  puebla.
 * **Una temporada por corrida.** El piloto reescribe las 12 tablas completas en cada ejecución; no
   hay particionado por temporada ni MERGE incremental todavía.
 * **DuckDB sobre Google Drive.** El archivo `.duckdb` puede fallar por bloqueo del sistema de

@@ -670,6 +670,222 @@ def _completar_equipos_faltantes(
     return pd.DataFrame(filas)
 
 
+# ---------------------------------------------------------------------------
+# Respaldo FPL cuando Understat bloquea la IP
+# ---------------------------------------------------------------------------
+
+
+def _cargar_respaldo(
+    rutas: Any,
+    temporada: str,
+    fuentes: dict[str, dict[str, Any]],
+) -> understat.RespaldoFPL | None:
+    try:
+        respaldo = understat.descargar_respaldo(temporada, rutas)
+    except Exception as exc:
+        LOG.warning("Respaldo FPL no disponible: %s", exc)
+        fuentes["fpl_respaldo"] = {"estado": "no_disponible", "motivo": str(exc)[:300]}
+        return None
+    fuentes["fpl_respaldo"] = {
+        "estado": "ok",
+        "jugadores_csv": len(respaldo.jugadores),
+        "partidos_jugador_csv": len(respaldo.partidos_jugador),
+        "avisos": respaldo.avisos[:5],
+    }
+    LOG.info(
+        "Respaldo FPL cargado: %s jugadores y %s filas jugador-partido",
+        len(respaldo.jugadores),
+        len(respaldo.partidos_jugador),
+    )
+    return respaldo
+
+
+def _indice_xg_equipos(
+    equipos_xg: pd.DataFrame, resolutor: ResolutorEntidades
+) -> dict[tuple[str, dt.date], dict[str, Any]]:
+    indice: dict[tuple[str, dt.date], dict[str, Any]] = {}
+    for fila in equipos_xg.to_dict("records"):
+        equipo_id = resolutor.resolver(
+            "EQUIPO", str(fila["equipo"]), "FPL_CSV", str(fila["equipo"])
+        ).id_canonico
+        indice.setdefault((equipo_id, fila["fecha"]), fila)
+    return indice
+
+
+def _buscar_xg(
+    indice: dict[tuple[str, dt.date], dict[str, Any]],
+    equipo_id: str,
+    fecha: dt.date,
+) -> dict[str, Any] | None:
+    encontrado = indice.get((equipo_id, fecha))
+    if encontrado is not None:
+        return encontrado
+    for desfase in (-1, 1):
+        encontrado = indice.get((equipo_id, fecha + dt.timedelta(days=desfase)))
+        if encontrado is not None:
+            return encontrado
+    return None
+
+
+def _aplicar_xg_respaldo(
+    partidos: pd.DataFrame,
+    equipos_xg: pd.DataFrame,
+    resolutor: ResolutorEntidades,
+) -> tuple[pd.DataFrame, int]:
+    """Rellena xg_local/xg_visitante con la serie por equipo del respaldo."""
+    if equipos_xg is None or equipos_xg.empty:
+        return partidos, 0
+
+    indice = _indice_xg_equipos(equipos_xg, resolutor)
+    partidos = partidos.copy()
+    aplicados = 0
+    for posicion, partido in partidos.iterrows():
+        local = _buscar_xg(indice, partido["local_team_id"], partido["fecha"])
+        visitante = _buscar_xg(indice, partido["visitante_team_id"], partido["fecha"])
+        if local is None or visitante is None:
+            continue
+        if not bool(local["es_local"]) or bool(visitante["es_local"]):
+            LOG.debug("xG de respaldo inconsistente para %s", partido["partido_id"])
+            continue
+        if pd.isna(local.get("xg")) or pd.isna(visitante.get("xg")):
+            continue
+        partidos.at[posicion, "xg_local"] = local["xg"]
+        partidos.at[posicion, "xg_visitante"] = visitante["xg"]
+        partidos.at[posicion, "npxg_local"] = local.get("npxg")
+        partidos.at[posicion, "npxg_visitante"] = visitante.get("npxg")
+        partidos.at[posicion, "fuente_metricas"] = "FPL_CSV"
+        partidos.at[posicion, "estado_metricas"] = "PARCIAL"
+        aplicados += 1
+
+    LOG.info("Respaldo FPL: xG aplicado a %s partidos", aplicados)
+    return partidos, aplicados
+
+
+def _indice_partidos(partidos: pd.DataFrame) -> dict[tuple[str, str], list[tuple[dt.date, str]]]:
+    indice: dict[tuple[str, str], list[tuple[dt.date, str]]] = defaultdict(list)
+    for partido in partidos.to_dict("records"):
+        indice[(partido["local_team_id"], partido["visitante_team_id"])].append(
+            (partido["fecha"], partido["partido_id"])
+        )
+    return indice
+
+
+def _buscar_partido(
+    indice: dict[tuple[str, str], list[tuple[dt.date, str]]],
+    local_id: str,
+    visitante_id: str,
+    fecha: dt.date,
+) -> str | None:
+    mejor: tuple[int, str] | None = None
+    for fecha_partido, partido_id in indice.get((local_id, visitante_id), []):
+        desfase = abs((fecha_partido - fecha).days)
+        if desfase <= 1 and (mejor is None or desfase < mejor[0]):
+            mejor = (desfase, partido_id)
+    return mejor[1] if mejor else None
+
+
+def _jugadores_desde_respaldo(
+    resolutor: ResolutorEntidades,
+    partidos: pd.DataFrame,
+    respaldo: understat.RespaldoFPL | None,
+    ahora: dt.datetime,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
+    """Construye jugadores y jugador_partidos desde los CSV de FPL."""
+    columnas_dim = [c.nombre for c in schema.JUGADORES.columnas]
+    if respaldo is None or respaldo.partidos_jugador.empty:
+        return pd.DataFrame(columns=columnas_dim), _vacia("jugador_partidos"), {"estado": "sin_datos"}
+
+    indice = _indice_partidos(partidos)
+    dim: dict[str, dict[str, Any]] = {}
+    for fila in respaldo.jugadores.to_dict("records"):
+        nombre = str(fila.get("nombre") or "").strip()
+        equipo_nombre = str(fila.get("equipo") or "").strip()
+        if not nombre or not equipo_nombre:
+            continue
+        equipo = resolutor.resolver("EQUIPO", equipo_nombre, "FPL_CSV", equipo_nombre)
+        jugador = resolutor.resolver("JUGADOR", nombre, "FPL_CSV", str(fila["fpl_id"]))
+        if jugador.id_canonico in dim:
+            continue
+        dim[jugador.id_canonico] = {
+            "jugador_id": jugador.id_canonico,
+            "nombre": nombre,
+            "nombre_normalizado": normalizar(nombre),
+            "nombre_completo": nombre,
+            "fecha_nacimiento": None,
+            "nacionalidad": None,
+            "posicion": fila.get("posicion"),
+            "pie": None,
+            "altura_cm": None,
+            "equipo_actual_id": equipo.id_canonico,
+            "fuente_origen": "FPL_CSV",
+            "created_at": ahora,
+        }
+
+    hechos: list[dict[str, Any]] = []
+    sin_partido = 0
+    for fila in respaldo.partidos_jugador.to_dict("records"):
+        local_nombre = str(fila["equipo"] if fila["es_local"] else fila["rival"])
+        visitante_nombre = str(fila["rival"] if fila["es_local"] else fila["equipo"])
+        local = resolutor.resolver("EQUIPO", local_nombre, "FPL_CSV", local_nombre)
+        visitante = resolutor.resolver("EQUIPO", visitante_nombre, "FPL_CSV", visitante_nombre)
+        marca = fila["kickoff_utc"]
+        fecha = marca.date() if hasattr(marca, "date") else marca
+        partido_id = _buscar_partido(indice, local.id_canonico, visitante.id_canonico, fecha)
+        if partido_id is None:
+            sin_partido += 1
+            continue
+        jugador = resolutor.resolver(
+            "JUGADOR", str(fila["nombre"]), "FPL_CSV", str(fila["fpl_id"])
+        )
+        hechos.append(
+            {
+                "partido_id": partido_id,
+                "jugador_id": jugador.id_canonico,
+                "equipo_id": local.id_canonico if fila["es_local"] else visitante.id_canonico,
+                "titular": None,
+                "minutos": _entero(fila.get("minutos")),
+                "posicion": fila.get("posicion"),
+                "goles": _entero(fila.get("goles")),
+                "asistencias": _entero(fila.get("asistencias")),
+                "tiros": None,
+                "tiros_a_puerta": None,
+                "pases_clave": None,
+                "xg": None,
+                "npxg": None,
+                "xa": None,
+                "sca": None,
+                "gca": None,
+                "gk_psxg": None,
+                "tarjetas_amarillas": _entero(fila.get("tarjetas_amarillas")),
+                "tarjetas_rojas": _entero(fila.get("tarjetas_rojas")),
+                "rating": None,
+                "fuente_metricas": "FPL_CSV",
+            }
+        )
+
+    partidos_jugador = pd.DataFrame(hechos)
+    duplicados = 0
+    if not partidos_jugador.empty:
+        antes = len(partidos_jugador)
+        partidos_jugador = partidos_jugador.drop_duplicates(subset=["partido_id", "jugador_id"])
+        duplicados = antes - len(partidos_jugador)
+    estado = {
+        "estado": "ok" if not partidos_jugador.empty else "sin_partidos_mapeados",
+        "jugadores": len(dim),
+        "filas": len(partidos_jugador),
+        "sin_partido": sin_partido,
+        "duplicados_descartados": duplicados,
+        "xg_jugador": "no_publicado_por_la_fuente",
+    }
+    LOG.info(
+        "Respaldo FPL: %s jugadores y %s filas jugador-partido (%s sin partido mapeado)",
+        len(dim),
+        len(partidos_jugador),
+        sin_partido,
+    )
+    return pd.DataFrame(dim.values()).reindex(columns=columnas_dim), partidos_jugador, estado
+
+
 def ejecutar(
     raiz: str | Path | None = None,
     temporada: str = TEMPORADA_PILOTO,
@@ -679,6 +895,7 @@ def ejecutar(
     permitir_descarga: bool = True,
     forzar_descarga: bool = False,
     division: str = DIVISION_FOOTBALL_DATA,
+    usar_respaldo: bool = True,
 ) -> InformeETL:
     inicio = time.perf_counter()
     resultado_init = inicializar(raiz)
@@ -741,6 +958,10 @@ def ejecutar(
 
     arbitros, arbitro_por_nombre = construir_dim_arbitros(resolutor, base, ahora)
 
+    respaldo: understat.RespaldoFPL | None = None
+    if usar_respaldo and metricas.empty:
+        respaldo = _cargar_respaldo(almacen.rutas, temporada, fuentes)
+
     partidos, mapeo = construir_partidos(base, metricas, ids_local, ids_visitante, temporada)
     partidos["arbitro_id"] = [
         arbitro_por_nombre.get(str(nombre).strip()) if nombre else None for nombre in base["arbitro"]
@@ -748,6 +969,10 @@ def ejecutar(
     partidos["estadio_id"] = [
         info_equipos.get(equipo_id, {}).get("estadio_id") for equipo_id in partidos["local_team_id"]
     ]
+    if respaldo is not None:
+        partidos, aplicados = _aplicar_xg_respaldo(partidos, respaldo.equipos_xg, resolutor)
+        if fuentes.get("fpl_respaldo", {}).get("estado") == "ok":
+            fuentes["fpl_respaldo"]["partidos_con_xg"] = aplicados
     LOG.info("Partidos construidos: %s", len(partidos))
 
     mercado = football_data.construir_mercado_cuotas(
@@ -764,6 +989,21 @@ def ejecutar(
         resolutor, partidos, mapeo, max_partidos_jugadores
     )
     fuentes["understat"]["jugadores"] = estado_jugadores
+
+    if jugador_partidos.empty and usar_respaldo:
+        if respaldo is None:
+            respaldo = _cargar_respaldo(almacen.rutas, temporada, fuentes)
+            if respaldo is not None:
+                partidos, aplicados = _aplicar_xg_respaldo(partidos, respaldo.equipos_xg, resolutor)
+                if fuentes.get("fpl_respaldo", {}).get("estado") == "ok":
+                    fuentes["fpl_respaldo"]["partidos_con_xg"] = aplicados
+        if respaldo is not None:
+            jugadores_fpl, hechos_fpl, estado_fpl = _jugadores_desde_respaldo(
+                resolutor, partidos, respaldo, ahora
+            )
+            jugadores = _unir_jugadores(jugadores, jugadores_fpl)
+            jugador_partidos = hechos_fpl if not hechos_fpl.empty else jugador_partidos
+            fuentes.setdefault("fpl_respaldo", {})["ingesta_jugadores"] = estado_fpl
 
     disponibilidad, jugadores_sofascore, estado_sofascore = (
         construir_disponibilidad(
@@ -897,6 +1137,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Cuantos partidos se consultan para estadisticas por jugador (0 desactiva)",
     )
     parser.add_argument("--sin-understat", action="store_true")
+    parser.add_argument(
+        "--sin-respaldo",
+        action="store_true",
+        help="No usa los CSV de Fantasy-Premier-League cuando Understat bloquea la IP",
+    )
     parser.add_argument("--sin-sofascore", action="store_true")
     parser.add_argument("--sin-descarga", action="store_true", help="Solo usa cache local")
     parser.add_argument("--forzar-descarga", action="store_true")
@@ -914,6 +1159,7 @@ def main(argv: list[str] | None = None) -> int:
             permitir_descarga=not args.sin_descarga,
             forzar_descarga=args.forzar_descarga,
             division=args.division,
+            usar_respaldo=not args.sin_respaldo,
         )
     except validations.ErrorIntegridadDW as exc:
         LOG.error("El DW no paso las validaciones y no se publica:\n%s", exc)

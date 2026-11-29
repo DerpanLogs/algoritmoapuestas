@@ -195,7 +195,7 @@ PARTIDOS = Tabla(
         _c("resultado", "VARCHAR", True, "H, D o A"),
         _c("estado_partido", "VARCHAR", True),
         _c("fuente_resultado", "VARCHAR", True),
-        _c("fuente_metricas", "VARCHAR", True, "UNDERSTAT, FBREF_HIST, SOFASCORE o FOOTBALL_DATA"),
+        _c("fuente_metricas", "VARCHAR", True, "UNDERSTAT, FBREF_HIST, SOFASCORE, FPL_CSV o FOOTBALL_DATA"),
         _c("estado_metricas", "VARCHAR", True, "COMPLETE, PARCIAL, BASIC_ONLY o SIN_METRICAS"),
         _c("xg_local", "DOUBLE", True),
         _c("xg_visitante", "DOUBLE", True),
