@@ -1,0 +1,14 @@
+__pycache__/
+.ipynb_checkpoints/
+data/
+*.duckdb
+*.parquet
+
+# Entorno y artefactos de desarrollo
+.venv/
+.tmp/
+.pytest_cache/
+_dwtest/
+*.egg-info/
+*.pyc
+.DS_Store
