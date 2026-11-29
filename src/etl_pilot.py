@@ -32,7 +32,6 @@ from .config import (
     DIVISION_FOOTBALL_DATA,
     LIGA_PILOTO,
     TEMPORADA_PILOTO,
-    TEMPORADA_UNDERSTAT,
     configurar_logging,
     ruta_repo,
 )
@@ -679,6 +678,7 @@ def ejecutar(
     usar_sofascore: bool = True,
     permitir_descarga: bool = True,
     forzar_descarga: bool = False,
+    division: str = DIVISION_FOOTBALL_DATA,
 ) -> InformeETL:
     inicio = time.perf_counter()
     resultado_init = inicializar(raiz)
@@ -697,7 +697,7 @@ def ejecutar(
     ruta_csv = football_data.descargar_temporada(
         temporada,
         almacen.rutas,
-        division=DIVISION_FOOTBALL_DATA,
+        division=division,
         permitir_descarga=permitir_descarga,
         forzar=forzar_descarga,
     )
@@ -725,7 +725,7 @@ def ejecutar(
     fuentes["understat"] = {"estado": "omitido"}
     if usar_understat:
         try:
-            metricas = understat.descargar_liga(TEMPORADA_UNDERSTAT)
+            metricas = understat.descargar_liga(temporada.split("-")[0].strip())
             metricas["local_id"] = [
                 resolutor.resolver("EQUIPO", n, "UNDERSTAT", n).id_canonico for n in metricas["local"]
             ]
@@ -913,6 +913,7 @@ def main(argv: list[str] | None = None) -> int:
             usar_sofascore=not args.sin_sofascore,
             permitir_descarga=not args.sin_descarga,
             forzar_descarga=args.forzar_descarga,
+            division=args.division,
         )
     except validations.ErrorIntegridadDW as exc:
         LOG.error("El DW no paso las validaciones y no se publica:\n%s", exc)
